@@ -77,13 +77,18 @@ jobs:
             qcom/sm7125-realme-rmx2061.dtb
           make -j$(nproc) O="$OUT" ARCH=$ARCH Image.gz
 
+      - name: Copy Image.gz + DTB to output root
+        run: |
+          cp "$OUT/arch/arm64/boot/Image.gz" "$OUT/Image.gz"
+          cp "$OUT/arch/arm64/boot/dts/qcom/sm7125-realme-rmx2061.dtb" "$OUT/sm7125-realme-rmx2061.dtb"
+
       - name: Package DTB 15-slot
         run: |
           python3 - "$OUT" <<'PY'
           import sys
           from pathlib import Path
           out = Path(sys.argv[1])
-          dtb = (out / "arch/arm64/boot/dts/qcom/sm7125-realme-rmx2061.dtb").read_bytes()
+          dtb = (out / "sm7125-realme-rmx2061.dtb").read_bytes()
           (out / "sm7125-realme-rmx2061-15slots.dtb").write_bytes(dtb * 15)
           PY
 

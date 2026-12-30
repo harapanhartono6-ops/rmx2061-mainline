@@ -73,7 +73,7 @@ jobs:
       - name: Build DTB + Image.gz
         run: |
           cd src
-          make -j$(nproc) O="$OUT" ARCH=$ARCH DTC_FLAGS="-" \
+          make -j$(nproc) O="$OUT" ARCH=$ARCH DTC_FLAGS="-@" \
             qcom/sm7125-realme-rmx2061.dtb
           make -j$(nproc) O="$OUT" ARCH=$ARCH Image.gz
 

@@ -107,6 +107,18 @@ jobs:
             --output "$OUT/rmx2061-mainline-boot.img"
           ls -lh "$OUT"
 
+      - name: Sign boot.img with AVB
+        run: |
+          KEY="$GITHUB_WORKSPACE/build/testkey_rsa2048.pem"
+          bash build/generate_testkey.sh "$KEY"
+          python3 build/avbtool.py add_hash_footer \
+            --image "$OUT/rmx2061-mainline-boot.img" \
+            --partition_name boot \
+            --partition_size 67108864 \
+            --key "$KEY" \
+            --algorithm SHA256_RSA2048
+          python3 -c "d=open('$OUT/rmx2061-mainline-boot.img','rb').read(); print('AVB footer present:', b'AVBf' in d[-64:])"
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:

@@ -15,6 +15,8 @@ dan charger ditulis ulang / di-porting ulang.
 rmx2061-mainline/
 ├── build.sh                          # build reproduktif sampai boot.img
 ├── build-initramfs.sh                # initramfs rescue (busybox + RNDIS/telnetd)
+├── build-anykernel3.sh               # buat zip AnyKernel3 flashable
+├── anykernel3/                       # skeleton AnyKernel3 + anykernel.sh RMX2061
 ├── TESTING.md                        # panduan flash OrangeFox + ambil log
 ├── initramfs/init                    # init rescue shell
 ├── configs/rmx2061.fragment          # kernel config fragment RMX2061
@@ -76,6 +78,9 @@ Diverifikasi dari `arch/arm64/boot/dts/19721/` (Muse, kernel 4.14):
   + **telnetd** (port 23) + **httpd** (port 80, `/www/dmesg.txt`).
 - **boot.img siap flash**: `out/rmx2061-mainline-boot.img` (header v2,
   64 MB, AVB-signed) + `out/vbmeta-disabled.img`.
+- **Zip AnyKernel3 flashable**: `out/rmx2061-mainline-7.4-<timestamp>.zip`
+  — flash langsung dari OrangeFox (Install → pilih zip), isi: Image.gz (zImage),
+  DTB 15-slot (dtb.img), initramfs rescue (ramdisk-new.cpio.gz).
 - Panduan uji: **`TESTING.md`**.
 
 ### Blocker & belum selesai ⚠️
@@ -114,6 +119,7 @@ Output di `out/`:
 - `sm7125-realme-rmx2061-15slots.dtb` (15-slot array untuk boot.img)
 - `initramfs.cpio.gz` (rescue shell + RNDIS/telnetd/httpd)
 - `rmx2061-mainline-boot.img` (siap di-flash via OrangeFox)
+- `rmx2061-mainline-7.4-<timestamp>.zip` (AnyKernel3, flash via recovery)
 - `vbmeta-disabled.img`
 - `SHA256SUMS.txt`
 

@@ -7,7 +7,8 @@
 
 | File | Keterangan |
 |---|---|
-| `out/rmx2061-mainline-boot.img` | **boot.img** (header v2, Image.gz + DTB 15-slot + initramfs rescue, AVB-signed 64 MB) — **ini yang di-flash** |
+| `out/rmx2061-mainline-7.4-<timestamp>.zip` | **AnyKernel3 zip** — flash langsung dari OrangeFox (Install → pilih zip). Isi: Image.gz (zImage), DTB 15-slot (dtb.img), initramfs rescue (ramdisk-new.cpio.gz) |
+| `out/rmx2061-mainline-boot.img` | **boot.img** (header v2, Image.gz + DTB 15-slot + initramfs rescue, AVB-signed 64 MB) — alternatif flash via Install Image → Boot |
 | `out/vbmeta-disabled.img` | vbmeta kosong (flags=2, disabled) jika perlu untuk melewati verifikasi AVB |
 | `out/Image.gz` | kernel saja (18 MB) |
 | `out/sm7125-realme-rmx2061.dtb` | DTB tunggal |
@@ -37,12 +38,11 @@ Simpan `stock-boot.img` baik-baik. Untuk kembali ke Android:
 
 ## 1. Flash via OrangeFox Recovery
 
-1. Salin `out/rmx2061-mainline-boot.img` ke microSD / memory internal.
+1. Salin `out/rmx2061-mainline-7.4-<timestamp>.zip` (atau `rmx2061-mainline-boot.img`) ke microSD / memory internal.
 2. Boot ke OrangeFox (Volume Up + Power → Recovery).
-3. Menu **Install** (pilih **Install Image**) → pilih file
-   `rmx2061-mainline-boot.img`.
-4. Pilih partisi target **Boot** (jangan Recovery/System!).
-5. Swipe untuk konfirmasi.
+3. Menu **Install** → pilih file `.zip` (recommended, otomatis target partisi boot).
+   Atau **Install** → **Install Image** → pilih `rmx2061-mainline-boot.img` → partisi **Boot**.
+4. Swipe untuk konfirmasi.
 6. (Opsional) Jika device menolak boot karena AVB, reboot ke OrangeFox lagi,
    **Install Image** → `vbmeta-disabled.img` → partisi **VBMeta**
    (atau ungkap "AVB/Verity" di menu).

@@ -109,7 +109,8 @@ jobs:
 
       - name: Sign boot.img with AVB
         run: |
-          KEY="$GITHUB_WORKSPACE/build/testkey_rsa2048.pem"
+          KEY="$RUNNER_TEMP/testkey_rsa2048.pem"
+          rm -f "$KEY"
           bash build/generate_testkey.sh "$KEY"
           python3 build/avbtool.py add_hash_footer \
             --image "$OUT/rmx2061-mainline-boot.img" \

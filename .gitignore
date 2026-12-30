@@ -3,3 +3,4 @@ kbuild/
 out/
 *.o
 *.cmd
+build/testkey_rsa2048.pem

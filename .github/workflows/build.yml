@@ -120,6 +120,11 @@ jobs:
             --algorithm SHA256_RSA2048
           python3 -c "d=open('$OUT/rmx2061-mainline-boot.img','rb').read(); print('AVB footer present:', b'AVBf' in d[-64:])"
 
+      - name: Build AnyKernel3 flashable zip
+        run: |
+          sudo apt-get install -y zip
+          bash build-anykernel3.sh
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -130,4 +135,5 @@ jobs:
             ${{ env.OUT }}/sm7125-realme-rmx2061-15slots.dtb
             ${{ env.OUT }}/initramfs.cpio.gz
             ${{ env.OUT }}/rmx2061-mainline-boot.img
+            ${{ env.OUT }}/rmx2061-mainline-7.4-*.zip
           retention-days: 14

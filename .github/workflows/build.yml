@@ -18,8 +18,6 @@ jobs:
     env:
       ARCH: arm64
       CROSS_COMPILE: aarch64-linux-gnu-
-      CC: clang
-      LLVM: 1
       OUT: ${{ github.workspace }}/out
     steps:
       - name: Checkout
@@ -29,9 +27,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libssl-dev \
-            libelf-dev cpio kmod device-tree-compiler \
-            gcc-aarch64-linux-gnu clang llvm zip python3 busybox-static
-          clang --version | head -1
+            libelf-dev cpio kmod device-tree-compiler gcc-aarch64-linux-gnu \
+            zip python3 busybox-static patch
           aarch64-linux-gnu-gcc --version | head -1
 
       - name: Set up workspace

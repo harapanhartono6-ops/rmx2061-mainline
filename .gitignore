@@ -1,0 +1,5 @@
+src/
+kbuild/
+out/
+*.o
+*.cmd

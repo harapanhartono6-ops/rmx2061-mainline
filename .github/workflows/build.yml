@@ -1,0 +1,116 @@
+name: Build RMX2061 mainline kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'patches/**'
+      - 'dts/**'
+      - 'configs/**'
+      - 'initramfs/**'
+      - '.github/workflows/build.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ARCH: arm64
+      CROSS_COMPILE: aarch64-linux-gnu-
+      CC: clang
+      LLVM: 1
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev \
+            libelf-dev cpio kmod device-tree-compiler \
+            gcc-aarch64-linux-gnu clang llvm zip python3 busybox-static
+          clang --version | head -1
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Set up workspace
+        run: |
+          mkdir -p "$OUT"
+
+      - name: Checkout kernel source
+        run: |
+          git clone --depth 1 --branch sm7125-7.4.0-next-20261113 \
+            https://github.com/sm7125-mainline/linux.git "$GITHUB_WORKSPACE/src"
+          echo "kernel src ready"
+
+      - name: Install RMX2061 DTS + stubs
+        run: |
+          cp dts/sm7125-realme-rmx2061.dts src/arch/arm64/boot/dts/qcom/
+          cp dts/abl_compat_stubs.dtsi src/arch/arm64/boot/dts/qcom/
+          grep -q sm7125-realme-rmx2061.dtb src/arch/arm64/boot/dts/qcom/Makefile \
+            || echo 'dtb-$(CONFIG_ARCH_QCOM) += sm7125-realme-rmx2061.dtb' \
+               >> src/arch/arm64/boot/dts/qcom/Makefile
+
+      - name: Apply bring-up patch
+        run: |
+          cd src
+          if patch -p1 -R --dry-run < ../patches/0001-rmx2061-mainline-bringup.patch >/dev/null 2>&1; then
+            echo "already applied"
+          else
+            patch -p1 -F3 < ../patches/0001-rmx2061-mainline-bringup.patch
+          fi
+
+      - name: Configure kernel
+        run: |
+          cd src
+          make O="$OUT" ARCH=$ARCH defconfig
+          scripts/kconfig/merge_config.sh -m -O "$OUT" \
+            "$OUT/.config" arch/arm64/configs/sm7125.config
+          scripts/kconfig/merge_config.sh -m -O "$OUT" \
+            "$OUT/.config" ../configs/rmx2061.fragment
+          make O="$OUT" ARCH=$ARCH olddefconfig
+
+      - name: Build DTB + Image.gz
+        run: |
+          cd src
+          make -j$(nproc) O="$OUT" ARCH=$ARCH DTC_FLAGS="-" \
+            qcom/sm7125-realme-rmx2061.dtb
+          make -j$(nproc) O="$OUT" ARCH=$ARCH Image.gz
+
+      - name: Package DTB 15-slot
+        run: |
+          python3 - "$OUT" <<'PY'
+          import sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          dtb = (out / "arch/arm64/boot/dts/qcom/sm7125-realme-rmx2061.dtb").read_bytes()
+          (out / "sm7125-realme-rmx2061-15slots.dtb").write_bytes(dtb * 15)
+          PY
+
+      - name: Build rescue initramfs
+        run: |
+          bash build-initramfs.sh > "$OUT/initramfs.cpio.gz"
+
+      - name: Pack boot.img
+        run: |
+          BOOT_CMDLINE="console=ttyMSM0,115200n8 earlycon fbcon=font:TER16x32"
+          python3 build/mkbootimg.py \
+            --kernel "$OUT/Image.gz" \
+            --ramdisk "$OUT/initramfs.cpio.gz" \
+            --dtb "$OUT/sm7125-realme-rmx2061-15slots.dtb" \
+            --cmdline "$BOOT_CMDLINE" \
+            --output "$OUT/rmx2061-mainline-boot.img"
+          ls -lh "$OUT"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmx2061-mainline
+          path: |
+            ${{ env.OUT }}/Image.gz
+            ${{ env.OUT }}/sm7125-realme-rmx2061.dtb
+            ${{ env.OUT }}/sm7125-realme-rmx2061-15slots.dtb
+            ${{ env.OUT }}/initramfs.cpio.gz
+            ${{ env.OUT }}/rmx2061-mainline-boot.img
+          retention-days: 14

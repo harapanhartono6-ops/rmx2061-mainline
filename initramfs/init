@@ -1,0 +1,100 @@
+#!/bin/busybox sh
+# Minimal rescue initramfs for Realme 6 Pro (RMX2061) mainline bring-up.
+#
+# Outputs:
+#   - serial console on ttyMSM0 (uart8, 0xa88000, 115200n8) via earlycon
+#   - USB RNDIS gadget (usb0, 172.16.42.1/24) + telnetd (port 23) so that
+#     dmesg / device-tree / /proc can be inspected without a UART cable.
+#
+# If the display works, fbcon also mirrors the boot log on screen.
+
+/bin/busybox --install -s /bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+
+ifconfig lo 127.0.0.1 up
+
+echo "============================================================"
+echo " Realme 6 Pro (RMX2061) - mainline 7.4 rescue initramfs"
+echo "============================================================"
+cat /proc/version
+echo
+echo "--- /proc/device-tree/compatible ---"
+tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null || echo "no device-tree"
+echo
+echo "--- dmesg (first 60 lines) ---"
+dmesg | head -60
+echo
+echo "--- dmesg (last 80 lines) ---"
+dmesg | tail -80
+
+# ---------------------------------------------------------------------------
+# USB RNDIS gadget + telnetd so logs are reachable over USB without UART.
+# ---------------------------------------------------------------------------
+setup_usb_gadget() {
+    [ -d /sys/class/udc ] || return 0
+    UDC="$(ls /sys/class/udc 2>/dev/null | head -1)"
+    [ -n "$UDC" ] || return 0
+
+    mount -t configfs none /sys/kernel/config 2>/dev/null
+    [ -d /sys/kernel/config/usb_gadget ] || return 0
+
+    G=/sys/kernel/config/usb_gadget/g1
+    mkdir -p "$G" 2>/dev/null
+    echo 0x18d1 > "$G/idVendor" 2>/dev/null
+    echo 0xd00d > "$G/idProduct" 2>/dev/null
+    mkdir -p "$G/strings/0x409" 2>/dev/null
+    echo "RMX2061" > "$G/strings/0x409/serialnumber" 2>/dev/null
+    echo "Realme" > "$G/strings/0x409/manufacturer" 2>/dev/null
+    echo "RMX2061 mainline rescue" > "$G/strings/0x409/product" 2>/dev/null
+
+    mkdir -p "$G/configs/c.1/strings/0x409" 2>/dev/null
+    echo "RNDIS" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null
+
+    mkdir -p "$G/functions/rndis.usb0" 2>/dev/null
+    ln -sf "$G/functions/rndis.usb0" "$G/configs/c.1/rndis.usb0" 2>/dev/null
+
+    echo "$UDC" > "$G/UDC" 2>/dev/null
+
+    # Give the gadget a moment to enumerate
+    sleep 2
+    ifconfig usb0 172.16.42.1 netmask 255.255.255.0 up 2>/dev/null
+
+    echo
+    echo "USB RNDIS: 172.16.42.1/24 (host: 172.16.42.2/24)"
+    echo "telnet 172.16.42.1  (busybox telnetd, login: root, no password)"
+    echo "Web log: http://172.16.42.1/ (busybox httpd, /www)"
+}
+
+# Create a tiny web root with dmesg for httpd
+mkdir -p /www
+dmesg > /www/dmesg.txt 2>/dev/null
+cp /proc/version /www/version.txt 2>/dev/null
+tr '\0' '\n' < /proc/device-tree/compatible > /www/compatible.txt 2>/dev/null
+cat > /www/index.html <<'EOF'
+<html><body>
+<h1>RMX2061 mainline 7.4 rescue</h1>
+<ul>
+<li><a href="dmesg.txt">dmesg</a></li>
+<li><a href="compatible.txt">/proc/device-tree/compatible</a></li>
+<li><a href="version.txt">/proc/version</a></li>
+</ul>
+</body></html>
+EOF
+
+setup_usb_gadget
+
+# Start telnetd and httpd (busybox). telnetd without login program gives a
+# root shell: use `telnetd -l /bin/sh`.
+telnetd -l /bin/sh -p 23 2>/dev/null
+httpd -p 80 -h /www 2>/dev/null
+
+echo
+echo "Shell on serial console (ttyMSM0). Commands: dmesg, ls /proc/device-tree,"
+echo "mount, cat /proc/interrupts, cat /sys/class/udc/*/state ..."
+echo
+
+exec /bin/sh

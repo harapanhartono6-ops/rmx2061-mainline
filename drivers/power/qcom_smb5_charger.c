@@ -1,0 +1,1448 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Qualcomm PM6150 / SMB5 Switch-Mode Battery Charger driver
+ *
+ * Manages the SMB5 charger peripherals (CHGR, DCDC status, BATIF, USBIN,
+ * MISC) on Qualcomm PM6150 and compatible PMICs while leaving USB-C/PD
+ * (0x1500/0x1700) to qcom_pmic_typec and OTG VBUS boost (0x1140/0x1152/0x1153)
+ * to qcom_usb_vbus-regulator.
+ */
+
+#include <linux/bits.h>
+#include <linux/devm-helpers.h>
+#include <linux/iio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/power_supply.h>
+#include <linux/regmap.h>
+#include <linux/string.h>
+#include <linux/thermal.h>
+#include <linux/workqueue.h>
+
+/* Peripheral offsets relative to CHGR base (0x1000) */
+#define SMB5_CHGR_OFFSET			0x000
+#define SMB5_DCDC_OFFSET			0x100
+#define SMB5_BATIF_OFFSET			0x200
+#define SMB5_USBIN_OFFSET			0x300
+#define SMB5_MISC_OFFSET			0x600
+
+/* CHGR registers */
+#define SMB5_BATTERY_CHARGER_STATUS_1		(SMB5_CHGR_OFFSET + 0x06)
+#define SMB5_CHARGER_STATUS_MASK		GENMASK(2, 0)
+
+#define SMB5_BATTERY_CHARGER_STATUS_2		(SMB5_CHGR_OFFSET + 0x07)
+#define SMB5_CHARGER_ERROR_BAT_OV_BIT		BIT(1)
+
+#define SMB5_BATTERY_CHARGER_STATUS_7		(SMB5_CHGR_OFFSET + 0x0d)
+#define SMB5_BAT_TEMP_HOT_SOFT_BIT		BIT(5)
+#define SMB5_BAT_TEMP_COLD_SOFT_BIT		BIT(4)
+#define SMB5_BAT_TEMP_TOO_HOT_BIT		BIT(3)
+#define SMB5_BAT_TEMP_TOO_COLD_BIT		BIT(2)
+
+#define SMB5_CHARGING_ENABLE_CMD		(SMB5_CHGR_OFFSET + 0x42)
+#define SMB5_CHARGING_ENABLE_BIT		BIT(0)
+
+#define SMB5_FAST_CHARGE_CURRENT_CFG		(SMB5_CHGR_OFFSET + 0x61)
+#define SMB5_ADC_ITERM_UP_THD_MSB		(SMB5_CHGR_OFFSET + 0x67)
+#define SMB5_ADC_ITERM_UP_THD_LSB		(SMB5_CHGR_OFFSET + 0x68)
+#define SMB5_FLOAT_VOLTAGE_CFG			(SMB5_CHGR_OFFSET + 0x70)
+#define SMB5_ENG_CHARGING_CFG			(SMB5_CHGR_OFFSET + 0xc0)
+#define SMB5_ITERM_USE_ANALOG_BIT		BIT(3)
+
+/* DCDC status registers (read-only; OTG boost belongs to vbus regulator) */
+#define SMB5_ICL_STATUS				(SMB5_DCDC_OFFSET + 0x07)
+
+#define SMB5_POWER_PATH_STATUS			(SMB5_DCDC_OFFSET + 0x0b)
+#define SMB5_USBIN_SUSPEND_STS_BIT		BIT(6)
+#define SMB5_USE_USBIN_BIT			BIT(4)
+#define SMB5_VALID_INPUT_SOURCE_BIT		BIT(0)
+
+/* USBIN registers */
+#define SMB5_APSD_STATUS			(SMB5_USBIN_OFFSET + 0x07)
+#define SMB5_APSD_DTC_STATUS_DONE_BIT		BIT(0)
+
+#define SMB5_APSD_RESULT_STATUS			(SMB5_USBIN_OFFSET + 0x08)
+#define SMB5_APSD_RESULT_MASK			GENMASK(6, 0)
+#define SMB5_FLOAT_CHARGER_BIT			BIT(4)
+#define SMB5_DCP_CHARGER_BIT			BIT(3)
+#define SMB5_CDP_CHARGER_BIT			BIT(2)
+#define SMB5_OCP_CHARGER_BIT			BIT(1)
+
+#define SMB5_USBIN_INT_RT_STS			(SMB5_USBIN_OFFSET + 0x10)
+#define SMB5_USBIN_PLUGIN_RT_STS_BIT		BIT(4)
+#define SMB5_USBIN_OV_RT_STS_BIT		BIT(3)
+#define SMB5_USBIN_UV_RT_STS_BIT		BIT(2)
+
+#define SMB5_USBIN_INT_LATCHED_CLR		(SMB5_USBIN_OFFSET + 0x14)
+
+#define SMB5_USBIN_CMD_IL			(SMB5_USBIN_OFFSET + 0x40)
+#define SMB5_USBIN_SUSPEND_BIT			BIT(0)
+
+#define SMB5_USBIN_CMD_ICL_OVERRIDE		(SMB5_USBIN_OFFSET + 0x42)
+#define SMB5_ICL_OVERRIDE_BIT			BIT(0)
+
+#define SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE	(SMB5_USBIN_OFFSET + 0x44)
+#define SMB5_ADAPTER_ALLOW_CONTINUOUS_BIT	BIT(3)
+
+#define SMB5_USBIN_ADAPTER_ALLOW_CFG		(SMB5_USBIN_OFFSET + 0x60)
+#define SMB5_ADAPTER_ALLOW_5V_TO_12V		12
+
+#define SMB5_USBIN_LOAD_CFG			(SMB5_USBIN_OFFSET + 0x65)
+#define SMB5_ICL_OVERRIDE_AFTER_APSD_BIT	BIT(4)
+
+#define SMB5_USBIN_ICL_OPTIONS			(SMB5_USBIN_OFFSET + 0x66)
+#define SMB5_USB51_MODE_BIT			BIT(1)
+#define SMB5_USBIN_MODE_CHG_BIT			BIT(0)
+
+#define SMB5_USBIN_CURRENT_LIMIT_CFG		(SMB5_USBIN_OFFSET + 0x70)
+
+#define SMB5_USBIN_AICL_OPTIONS_CFG		(SMB5_USBIN_OFFSET + 0x80)
+#define SMB5_SUSPEND_ON_COLLAPSE_USBIN_BIT	BIT(7)
+#define SMB5_USBIN_AICL_PERIODIC_RERUN_BIT	BIT(4)
+#define SMB5_USBIN_AICL_ADC_EN_BIT		BIT(3)
+#define SMB5_USBIN_AICL_EN_BIT			BIT(2)
+
+/* MISC registers */
+#define SMB5_BARK_BITE_WDOG_PET			(SMB5_MISC_OFFSET + 0x43)
+#define SMB5_BARK_BITE_WDOG_PET_BIT		BIT(0)
+
+#define SMB5_WD_CFG				(SMB5_MISC_OFFSET + 0x51)
+#define SMB5_WATCHDOG_TRIGGER_AFP_EN_BIT	BIT(7)
+#define SMB5_BARK_WDOG_INT_EN_BIT		BIT(6)
+#define SMB5_WDOG_TIMER_EN_ON_PLUGIN_BIT	BIT(1)
+#define SMB5_WDOG_TIMER_EN_BIT			BIT(0)
+
+/* SMB5 scaling & hardware limits (PM6150 uses pm8150b parameter table) */
+#define SMB5_CURRENT_STEP_UA			50000
+#define SMB5_ICL_MIN_UA				100000
+#define SMB5_ICL_DEFAULT_UA			3000000
+#define SMB5_ICL_MAX_UA				5000000
+#define SMB5_FCC_MIN_UA				100000
+#define SMB5_FCC_MAX_UA				6000000
+#define SMB5_FV_MIN_UV				3600000
+#define SMB5_FV_MAX_SAFE_UV			4450000
+#define SMB5_FV_STEP_UV				10000
+#define SMB5_ITERM_MIN_UA			50000
+#define SMB5_ITERM_DEFAULT_UA			100000
+#define SMB5_ITERM_MAX_UA			1000000
+#define SMB5_ADC_ITERM_FULL_SCALE_MA		10000
+#define SMB5_ADC_ITERM_MASK			32767
+
+/* PM6150 USBIN_I ADC buck-mode scaling: 0.2 V/A => 5 uA per uV */
+#define SMB5_USBIN_I_BUCK_MULT			5
+
+/* JEITA temperature defaults (decidegrees C) */
+#define SMB5_TEMP_COLD_DC			100
+#define SMB5_TEMP_COOL_DC			150
+#define SMB5_TEMP_WARM_DC			450
+#define SMB5_TEMP_HOT_DC			500
+#define SMB5_TEMP_HYST_DC			20
+
+/* PM6150 die thermal throttling thresholds (millidegrees C) */
+#define SMB5_DIE_TEMP_WARM_MC			75000
+#define SMB5_DIE_TEMP_HOT1_MC			83000
+#define SMB5_DIE_TEMP_HOT2_MC			90000
+#define SMB5_DIE_TEMP_CRIT_MC			98000
+#define SMB5_DIE_TEMP_HYST_MC			5000
+#define SMB5_DIE_TEMP_CRIT_HYST_MC		7000
+#define SMB5_DIE_FCC_WARM_UA			4500000
+#define SMB5_DIE_FCC_HOT1_UA			3500000
+#define SMB5_DIE_FCC_HOT2_UA			2000000
+
+#define SMB5_MONITOR_INTERVAL_MS		3000
+
+enum smb5_hw_charge_status {
+	SMB5_INHIBIT_CHARGE = 0,
+	SMB5_TRICKLE_CHARGE,
+	SMB5_PRE_CHARGE,
+	SMB5_FULLON_CHARGE,
+	SMB5_TAPER_CHARGE,
+	SMB5_TERMINATE_CHARGE,
+	SMB5_PAUSE_CHARGE,
+	SMB5_DISABLE_CHARGE,
+};
+
+enum smb5_jeita_zone {
+	SMB5_JZ_NORMAL = 0,
+	SMB5_JZ_COLD,
+	SMB5_JZ_COOL,
+	SMB5_JZ_WARM,
+	SMB5_JZ_HOT,
+};
+
+enum smb5_die_zone {
+	SMB5_DZ_NORMAL = 0,
+	SMB5_DZ_WARM,
+	SMB5_DZ_HOT1,
+	SMB5_DZ_HOT2,
+	SMB5_DZ_CRIT,
+};
+
+struct smb5_chip {
+	struct device *dev;
+	struct regmap *regmap;
+	unsigned int base;
+
+	struct power_supply *chg_psy;
+	struct power_supply_battery_info *batt_info;
+	struct iio_channel *usbin_v_chan;
+	struct iio_channel *usbin_i_chan;
+
+	struct mutex lock; /* protects charger policy and register writes */
+	struct delayed_work monitor_work;
+	int cable_irq;
+
+	struct notifier_block psy_nb;
+	int icl_ua;
+	int pd_icl_ua;
+	int fcc_ua;
+	int fv_uv;
+	int fv_max_uv;
+	int fcc_max_ua;
+	int iterm_ua;
+
+	int temp_cold_dc;
+	int temp_cool_dc;
+	int temp_warm_dc;
+	int temp_hot_dc;
+	enum smb5_jeita_zone jeita_zone;
+
+	struct thermal_zone_device *die_tz;
+	enum smb5_die_zone die_zone;
+
+	enum power_supply_charge_behaviour behaviour;
+	int start_threshold;
+	int end_threshold;
+	bool threshold_inhibit;
+};
+
+struct smb5_batt_prop_query {
+	struct power_supply *chg_psy;
+	enum power_supply_property psp;
+	union power_supply_propval val;
+	bool found;
+};
+
+static int smb5_find_batt_prop_cb(struct power_supply *psy, void *data)
+{
+	struct smb5_batt_prop_query *q = data;
+	int ret;
+
+	if (psy == q->chg_psy || psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
+		return 0;
+
+	ret = power_supply_get_property(psy, q->psp, &q->val);
+	if (!ret) {
+		q->found = true;
+		return 1;
+	}
+
+	return 0;
+}
+
+static int smb5_read_battery_prop(struct smb5_chip *chip,
+				  enum power_supply_property psp, int *out)
+{
+	struct smb5_batt_prop_query q = {
+		.chg_psy = chip->chg_psy,
+		.psp = psp,
+	};
+
+	if (!chip->chg_psy)
+		return -ENODEV;
+
+	power_supply_for_each_psy(&q, smb5_find_batt_prop_cb);
+	if (!q.found)
+		return -ENODEV;
+
+	*out = q.val.intval;
+	return 0;
+}
+
+struct smb5_tcpm_query {
+	struct power_supply *chg_psy;
+	int icl_ua;
+	bool found;
+};
+
+static int smb5_find_tcpm_psy_cb(struct power_supply *psy, void *data)
+{
+	struct smb5_tcpm_query *q = data;
+	union power_supply_propval val;
+
+	if (psy == q->chg_psy || psy->desc->type != POWER_SUPPLY_TYPE_USB ||
+	    !psy->desc->name || !strstarts(psy->desc->name, "tcpm-source-psy"))
+		return 0;
+
+	q->found = true;
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) ||
+	    !val.intval)
+		return 1;
+
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &val))
+		return 1;
+	if (val.intval != POWER_SUPPLY_USB_TYPE_PD &&
+	    val.intval != POWER_SUPPLY_USB_TYPE_PD_PPS)
+		return 1;
+
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX, &val) &&
+	    val.intval >= SMB5_ICL_MIN_UA)
+		q->icl_ua = val.intval;
+	else if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &val) &&
+		 val.intval >= SMB5_ICL_MIN_UA)
+		q->icl_ua = val.intval;
+
+	return 1;
+}
+
+static int smb5_read_tcpm_icl(struct smb5_chip *chip)
+{
+	struct smb5_tcpm_query q = {
+		.chg_psy = chip->chg_psy,
+	};
+
+	if (!chip->chg_psy)
+		return 0;
+
+	power_supply_for_each_psy(&q, smb5_find_tcpm_psy_cb);
+	return q.icl_ua;
+}
+
+static int smb5_effective_icl_ua(const struct smb5_chip *chip)
+{
+	if (chip->pd_icl_ua >= SMB5_ICL_MIN_UA)
+		return min(chip->icl_ua, chip->pd_icl_ua);
+
+	return chip->icl_ua;
+}
+
+static bool smb5_is_usb_plugged(struct smb5_chip *chip)
+{
+	unsigned int v;
+
+	if (regmap_read(chip->regmap, chip->base + SMB5_USBIN_INT_RT_STS, &v))
+		return false;
+
+	return !!(v & SMB5_USBIN_PLUGIN_RT_STS_BIT);
+}
+
+static bool smb5_usbin_fault_present(struct smb5_chip *chip)
+{
+	unsigned int v;
+
+	if (regmap_read(chip->regmap, chip->base + SMB5_USBIN_INT_RT_STS, &v))
+		return true;
+
+	return !!(v & (SMB5_USBIN_OV_RT_STS_BIT | SMB5_USBIN_UV_RT_STS_BIT));
+}
+
+static int smb5_set_usbin_suspended(struct smb5_chip *chip, bool suspend)
+{
+	return regmap_update_bits(chip->regmap,
+				  chip->base + SMB5_USBIN_CMD_IL,
+				  SMB5_USBIN_SUSPEND_BIT,
+				  suspend ? SMB5_USBIN_SUSPEND_BIT : 0);
+}
+
+static int smb5_set_charging_enabled(struct smb5_chip *chip, bool enable)
+{
+	return regmap_update_bits(chip->regmap,
+				  chip->base + SMB5_CHARGING_ENABLE_CMD,
+				  SMB5_CHARGING_ENABLE_BIT,
+				  enable ? SMB5_CHARGING_ENABLE_BIT : 0);
+}
+
+static int smb5_write_icl(struct smb5_chip *chip, int ua)
+{
+	int clamped = clamp(ua, SMB5_ICL_MIN_UA, SMB5_ICL_MAX_UA);
+	u8 raw = clamped / SMB5_CURRENT_STEP_UA;
+
+	return regmap_write(chip->regmap,
+			    chip->base + SMB5_USBIN_CURRENT_LIMIT_CFG, raw);
+}
+
+static int smb5_write_fcc(struct smb5_chip *chip, int ua)
+{
+	int clamped = clamp(ua, SMB5_FCC_MIN_UA, chip->fcc_max_ua);
+	u8 raw = clamped / SMB5_CURRENT_STEP_UA;
+
+	return regmap_write(chip->regmap,
+			    chip->base + SMB5_FAST_CHARGE_CURRENT_CFG, raw);
+}
+
+static int smb5_write_fv(struct smb5_chip *chip, int uv)
+{
+	int clamped = clamp(uv, SMB5_FV_MIN_UV, chip->fv_max_uv);
+	u8 raw = (clamped - SMB5_FV_MIN_UV) / SMB5_FV_STEP_UV;
+
+	return regmap_write(chip->regmap,
+			    chip->base + SMB5_FLOAT_VOLTAGE_CFG, raw);
+}
+
+static int smb5_write_iterm(struct smb5_chip *chip, int ua)
+{
+	int clamped_ma = clamp(ua, SMB5_ITERM_MIN_UA, SMB5_ITERM_MAX_UA) / 1000;
+	unsigned int cfg;
+	s16 raw;
+	u8 buf[2];
+	int ret;
+
+	ret = regmap_read(chip->regmap, chip->base + SMB5_ENG_CHARGING_CFG,
+			  &cfg);
+	if (ret)
+		return ret;
+	if (cfg & SMB5_ITERM_USE_ANALOG_BIT) {
+		dev_warn_once(chip->dev,
+			      "Analog ITERM active; skipping ADC ITERM write\n");
+		return 0;
+	}
+
+	/* SMB5 ADC convention: negative = charging current, 10 A full scale */
+	raw = (s16)div_s64((s64)(-clamped_ma) * SMB5_ADC_ITERM_MASK,
+			   SMB5_ADC_ITERM_FULL_SCALE_MA);
+	buf[0] = (raw >> 8) & 0xff;
+	buf[1] = raw & 0xff;
+
+	return regmap_bulk_write(chip->regmap,
+				 chip->base + SMB5_ADC_ITERM_UP_THD_MSB,
+				 buf, sizeof(buf));
+}
+
+static enum smb5_jeita_zone smb5_classify_jeita(struct smb5_chip *chip,
+						int temp_dc)
+{
+	switch (chip->jeita_zone) {
+	case SMB5_JZ_COLD:
+		if (temp_dc <= chip->temp_cold_dc + SMB5_TEMP_HYST_DC)
+			return SMB5_JZ_COLD;
+		break;
+	case SMB5_JZ_COOL:
+		if (temp_dc <= chip->temp_cold_dc)
+			return SMB5_JZ_COLD;
+		if (temp_dc <= chip->temp_cool_dc + SMB5_TEMP_HYST_DC)
+			return SMB5_JZ_COOL;
+		break;
+	case SMB5_JZ_WARM:
+		if (temp_dc >= chip->temp_hot_dc)
+			return SMB5_JZ_HOT;
+		if (temp_dc >= chip->temp_warm_dc - SMB5_TEMP_HYST_DC)
+			return SMB5_JZ_WARM;
+		break;
+	case SMB5_JZ_HOT:
+		if (temp_dc >= chip->temp_hot_dc - SMB5_TEMP_HYST_DC)
+			return SMB5_JZ_HOT;
+		break;
+	default:
+		break;
+	}
+
+	if (temp_dc <= chip->temp_cold_dc)
+		return SMB5_JZ_COLD;
+	if (temp_dc <= chip->temp_cool_dc)
+		return SMB5_JZ_COOL;
+	if (temp_dc >= chip->temp_hot_dc)
+		return SMB5_JZ_HOT;
+	if (temp_dc >= chip->temp_warm_dc)
+		return SMB5_JZ_WARM;
+	return SMB5_JZ_NORMAL;
+}
+
+static int smb5_zone_fcc_ua(struct smb5_chip *chip, enum smb5_jeita_zone z)
+{
+	switch (z) {
+	case SMB5_JZ_COLD:
+		return chip->fcc_ua / 4;
+	case SMB5_JZ_COOL:
+	case SMB5_JZ_WARM:
+		return chip->fcc_ua / 2;
+	case SMB5_JZ_HOT:
+		return -1;
+	default:
+		return chip->fcc_ua;
+	}
+}
+
+static enum smb5_die_zone smb5_classify_die(struct smb5_chip *chip,
+					    int temp_mc)
+{
+	switch (chip->die_zone) {
+	case SMB5_DZ_CRIT:
+		if (temp_mc > SMB5_DIE_TEMP_CRIT_MC - SMB5_DIE_TEMP_CRIT_HYST_MC)
+			return SMB5_DZ_CRIT;
+		break;
+	case SMB5_DZ_HOT2:
+		if (temp_mc >= SMB5_DIE_TEMP_CRIT_MC)
+			return SMB5_DZ_CRIT;
+		if (temp_mc > SMB5_DIE_TEMP_HOT2_MC - SMB5_DIE_TEMP_HYST_MC)
+			return SMB5_DZ_HOT2;
+		break;
+	case SMB5_DZ_HOT1:
+		if (temp_mc >= SMB5_DIE_TEMP_HOT2_MC)
+			return SMB5_DZ_HOT2;
+		if (temp_mc > SMB5_DIE_TEMP_HOT1_MC - SMB5_DIE_TEMP_HYST_MC)
+			return SMB5_DZ_HOT1;
+		break;
+	case SMB5_DZ_WARM:
+		if (temp_mc >= SMB5_DIE_TEMP_HOT1_MC)
+			return SMB5_DZ_HOT1;
+		if (temp_mc > SMB5_DIE_TEMP_WARM_MC - SMB5_DIE_TEMP_HYST_MC)
+			return SMB5_DZ_WARM;
+		break;
+	default:
+		break;
+	}
+
+	if (temp_mc >= SMB5_DIE_TEMP_CRIT_MC)
+		return SMB5_DZ_CRIT;
+	if (temp_mc >= SMB5_DIE_TEMP_HOT2_MC)
+		return SMB5_DZ_HOT2;
+	if (temp_mc >= SMB5_DIE_TEMP_HOT1_MC)
+		return SMB5_DZ_HOT1;
+	if (temp_mc >= SMB5_DIE_TEMP_WARM_MC)
+		return SMB5_DZ_WARM;
+	return SMB5_DZ_NORMAL;
+}
+
+static int smb5_die_fcc_ua(struct smb5_chip *chip, enum smb5_die_zone z)
+{
+	switch (z) {
+	case SMB5_DZ_WARM:
+		return min(chip->fcc_ua, SMB5_DIE_FCC_WARM_UA);
+	case SMB5_DZ_HOT1:
+		return min(chip->fcc_ua, SMB5_DIE_FCC_HOT1_UA);
+	case SMB5_DZ_HOT2:
+		return min(chip->fcc_ua, SMB5_DIE_FCC_HOT2_UA);
+	case SMB5_DZ_CRIT:
+		return -1;
+	default:
+		return chip->fcc_ua;
+	}
+}
+
+static bool smb5_needs_reapply(struct smb5_chip *chip)
+{
+	unsigned int v;
+
+	if (regmap_read(chip->regmap, chip->base + SMB5_USBIN_ICL_OPTIONS, &v))
+		return false;
+	if (!(v & SMB5_USBIN_MODE_CHG_BIT) || (v & SMB5_USB51_MODE_BIT))
+		return true;
+
+	if (regmap_read(chip->regmap, chip->base + SMB5_USBIN_LOAD_CFG, &v))
+		return false;
+	if (!(v & SMB5_ICL_OVERRIDE_AFTER_APSD_BIT))
+		return true;
+
+	return false;
+}
+
+/*
+ * Apply effective charging enable, FCC, and USBIN suspend state from
+ * JEITA zone, charge-control thresholds, and user charge_behaviour.
+ * Caller must hold chip->lock.
+ */
+static int smb5_apply_policy_locked(struct smb5_chip *chip)
+{
+	int target_fcc_ua, die_fcc_ua;
+	bool want_usbin_suspend = false;
+	bool want_chg_enable = true;
+	int ret;
+
+	target_fcc_ua = smb5_zone_fcc_ua(chip, chip->jeita_zone);
+	die_fcc_ua = smb5_die_fcc_ua(chip, chip->die_zone);
+	if (target_fcc_ua < 0 || die_fcc_ua < 0) {
+		/* Hot cell or PMIC die: inhibit cell charging while VBUS powers SoC */
+		want_chg_enable = false;
+	} else {
+		target_fcc_ua = min(target_fcc_ua, die_fcc_ua);
+		ret = smb5_write_fcc(chip, target_fcc_ua);
+		if (ret)
+			return ret;
+	}
+
+	ret = smb5_write_icl(chip, smb5_effective_icl_ua(chip));
+	if (ret)
+		return ret;
+
+	if (chip->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE) {
+		want_usbin_suspend = true;
+		want_chg_enable = false;
+	} else if (chip->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE ||
+		   chip->threshold_inhibit) {
+		/*
+		 * True AC passthrough: keep USBIN active so VBUS powers the
+		 * system rail (VPH_PWR) while holding battery current at 0 mA.
+		 */
+		want_chg_enable = false;
+	}
+
+	if (want_usbin_suspend) {
+		ret = smb5_set_usbin_suspended(chip, true);
+		if (ret)
+			return ret;
+	} else if (!smb5_usbin_fault_present(chip)) {
+		ret = smb5_set_usbin_suspended(chip, false);
+		if (ret)
+			return ret;
+	}
+
+	return smb5_set_charging_enabled(chip, want_chg_enable);
+}
+
+/*
+ * Configure SMB5 for software-controlled high-current charging while
+ * keeping hardware collapse protection and widening OVP for PD/PPS.
+ * Caller must hold chip->lock.
+ */
+static int smb5_apply_hw_config_locked(struct smb5_chip *chip)
+{
+	int ret;
+
+	ret = regmap_update_bits(chip->regmap,
+				 chip->base + SMB5_USBIN_AICL_OPTIONS_CFG,
+				 SMB5_USBIN_AICL_EN_BIT |
+				 SMB5_USBIN_AICL_PERIODIC_RERUN_BIT |
+				 SMB5_USBIN_AICL_ADC_EN_BIT |
+				 SMB5_SUSPEND_ON_COLLAPSE_USBIN_BIT,
+				 SMB5_SUSPEND_ON_COLLAPSE_USBIN_BIT);
+	if (ret)
+		return ret;
+
+	ret = smb5_write_icl(chip, smb5_effective_icl_ua(chip));
+	if (ret)
+		return ret;
+
+	ret = smb5_write_fv(chip, chip->fv_uv);
+	if (ret)
+		return ret;
+
+	ret = smb5_write_iterm(chip, chip->iterm_ua);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(chip->regmap,
+				 chip->base + SMB5_USBIN_ICL_OPTIONS,
+				 SMB5_USBIN_MODE_CHG_BIT | SMB5_USB51_MODE_BIT,
+				 SMB5_USBIN_MODE_CHG_BIT);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(chip->regmap,
+				 chip->base + SMB5_USBIN_CMD_ICL_OVERRIDE,
+				 SMB5_ICL_OVERRIDE_BIT, 0);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(chip->regmap,
+				 chip->base + SMB5_USBIN_LOAD_CFG,
+				 SMB5_ICL_OVERRIDE_AFTER_APSD_BIT,
+				 SMB5_ICL_OVERRIDE_AFTER_APSD_BIT);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(chip->regmap,
+			   chip->base + SMB5_USBIN_ADAPTER_ALLOW_CFG,
+			   SMB5_ADAPTER_ALLOW_5V_TO_12V);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(chip->regmap,
+			   chip->base + SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE,
+			   SMB5_ADAPTER_ALLOW_CONTINUOUS_BIT);
+	if (ret)
+		return ret;
+
+	regmap_write(chip->regmap, chip->base + SMB5_USBIN_INT_LATCHED_CLR,
+		     0xff);
+
+	return smb5_apply_policy_locked(chip);
+}
+
+static void smb5_update_supervision_locked(struct smb5_chip *chip,
+					   bool *changed)
+{
+	int temp_dc, die_mc, pd_icl_ua, cap = -1;
+	enum smb5_jeita_zone next_zone;
+	enum smb5_die_zone next_die;
+	bool next_inhibit = chip->threshold_inhibit;
+
+	if (!smb5_read_battery_prop(chip, POWER_SUPPLY_PROP_TEMP, &temp_dc)) {
+		next_zone = smb5_classify_jeita(chip, temp_dc);
+		if (next_zone != chip->jeita_zone) {
+			dev_info(chip->dev,
+				 "JEITA zone %d -> %d (temp=%d.%d C)\n",
+				 chip->jeita_zone, next_zone,
+				 temp_dc / 10, abs(temp_dc % 10));
+			chip->jeita_zone = next_zone;
+			*changed = true;
+		}
+	}
+
+	if (!chip->die_tz) {
+		struct thermal_zone_device *tz;
+
+		tz = thermal_zone_get_zone_by_name("pm6150-thermal");
+		if (!IS_ERR(tz))
+			chip->die_tz = tz;
+	}
+	if (chip->die_tz && !thermal_zone_get_temp(chip->die_tz, &die_mc)) {
+		next_die = smb5_classify_die(chip, die_mc);
+		if (next_die != chip->die_zone) {
+			dev_info(chip->dev,
+				 "PMIC die zone %d -> %d (die=%d.%d C, cap=%d mA)\n",
+				 chip->die_zone, next_die,
+				 die_mc / 1000, abs(die_mc % 1000) / 100,
+				 smb5_die_fcc_ua(chip, next_die) / 1000);
+			chip->die_zone = next_die;
+			*changed = true;
+		}
+	}
+
+	pd_icl_ua = smb5_read_tcpm_icl(chip);
+	if (pd_icl_ua != chip->pd_icl_ua) {
+		dev_info(chip->dev, "PD ICL limit %d -> %d mA\n",
+			 chip->pd_icl_ua / 1000, pd_icl_ua / 1000);
+		chip->pd_icl_ua = pd_icl_ua;
+		*changed = true;
+	}
+
+	if (chip->end_threshold < 100 &&
+	    !smb5_read_battery_prop(chip, POWER_SUPPLY_PROP_CAPACITY, &cap)) {
+		if (chip->threshold_inhibit) {
+			if (cap <= chip->start_threshold)
+				next_inhibit = false;
+		} else if (cap >= chip->end_threshold) {
+			next_inhibit = true;
+		}
+	} else {
+		next_inhibit = false;
+	}
+
+	if (next_inhibit != chip->threshold_inhibit) {
+		if (cap >= 0)
+			dev_info(chip->dev,
+				 "Charge threshold %s (cap=%d%%, range=%d..%d%%)\n",
+				 next_inhibit ? "inhibit (AC passthrough)" : "resume",
+				 cap, chip->start_threshold, chip->end_threshold);
+		else
+			dev_info(chip->dev,
+				 "Charge threshold %s (range=%d..%d%%)\n",
+				 next_inhibit ? "inhibit (AC passthrough)" : "resume",
+				 chip->start_threshold, chip->end_threshold);
+		chip->threshold_inhibit = next_inhibit;
+		*changed = true;
+	}
+}
+
+static void smb5_monitor_work(struct work_struct *work)
+{
+	struct smb5_chip *chip = container_of(work, struct smb5_chip,
+						 monitor_work.work);
+	bool plugged = smb5_is_usb_plugged(chip);
+	bool changed = false;
+
+	mutex_lock(&chip->lock);
+	if (plugged) {
+		smb5_update_supervision_locked(chip, &changed);
+		if (smb5_needs_reapply(chip)) {
+			smb5_apply_hw_config_locked(chip);
+			changed = true;
+		} else if (changed) {
+			smb5_apply_policy_locked(chip);
+		}
+	} else {
+		if (chip->threshold_inhibit || chip->pd_icl_ua) {
+			chip->threshold_inhibit = false;
+			chip->pd_icl_ua = 0;
+			changed = true;
+		}
+		/* Ensure USBIN suspend does not linger after cable removal */
+		if (chip->behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
+			smb5_set_usbin_suspended(chip, false);
+	}
+	mutex_unlock(&chip->lock);
+
+	if (changed && chip->chg_psy)
+		power_supply_changed(chip->chg_psy);
+
+	if (plugged)
+		schedule_delayed_work(&chip->monitor_work,
+				      msecs_to_jiffies(SMB5_MONITOR_INTERVAL_MS));
+}
+
+static int smb5_get_usb_online(struct smb5_chip *chip, int *val)
+{
+	unsigned int stat;
+	int ret;
+
+	ret = regmap_read(chip->regmap, chip->base + SMB5_POWER_PATH_STATUS,
+			  &stat);
+	if (ret)
+		return ret;
+
+	*val = !!(stat & SMB5_USE_USBIN_BIT) &&
+	       !!(stat & SMB5_VALID_INPUT_SOURCE_BIT);
+	return 0;
+}
+
+static int smb5_get_usb_type(struct smb5_chip *chip, int *val)
+{
+	unsigned int apsd_stat, res;
+	int online = 0, ret;
+
+	ret = smb5_get_usb_online(chip, &online);
+	if (ret)
+		return ret;
+	if (!online) {
+		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		return 0;
+	}
+
+	ret = regmap_read(chip->regmap, chip->base + SMB5_APSD_STATUS,
+			  &apsd_stat);
+	if (ret)
+		return ret;
+	if (!(apsd_stat & SMB5_APSD_DTC_STATUS_DONE_BIT)) {
+		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		return 0;
+	}
+
+	ret = regmap_read(chip->regmap, chip->base + SMB5_APSD_RESULT_STATUS,
+			  &res);
+	if (ret)
+		return ret;
+
+	res &= SMB5_APSD_RESULT_MASK;
+	if (res & SMB5_CDP_CHARGER_BIT)
+		*val = POWER_SUPPLY_USB_TYPE_CDP;
+	else if (res & (SMB5_DCP_CHARGER_BIT | SMB5_OCP_CHARGER_BIT |
+			SMB5_FLOAT_CHARGER_BIT))
+		*val = POWER_SUPPLY_USB_TYPE_DCP;
+	else
+		*val = POWER_SUPPLY_USB_TYPE_SDP;
+
+	return 0;
+}
+
+static int smb5_get_status(struct smb5_chip *chip, int *val)
+{
+	u8 stat[2];
+	int online = 0, ret;
+
+	ret = smb5_get_usb_online(chip, &online);
+	if (ret)
+		return ret;
+	if (!online) {
+		*val = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+	}
+
+	ret = regmap_bulk_read(chip->regmap,
+			       chip->base + SMB5_BATTERY_CHARGER_STATUS_1,
+			       stat, sizeof(stat));
+	if (ret)
+		return ret;
+
+	if (stat[1] & SMB5_CHARGER_ERROR_BAT_OV_BIT) {
+		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+
+	switch (stat[0] & SMB5_CHARGER_STATUS_MASK) {
+	case SMB5_TRICKLE_CHARGE:
+	case SMB5_PRE_CHARGE:
+	case SMB5_FULLON_CHARGE:
+	case SMB5_TAPER_CHARGE:
+		*val = POWER_SUPPLY_STATUS_CHARGING;
+		return 0;
+	case SMB5_TERMINATE_CHARGE:
+		*val = POWER_SUPPLY_STATUS_FULL;
+		return 0;
+	case SMB5_INHIBIT_CHARGE:
+	case SMB5_PAUSE_CHARGE:
+	case SMB5_DISABLE_CHARGE:
+		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	default:
+		*val = POWER_SUPPLY_STATUS_UNKNOWN;
+		return 0;
+	}
+}
+
+static int smb5_get_health(struct smb5_chip *chip, int *val)
+{
+	unsigned int st2, st7;
+	int ret;
+
+	ret = regmap_read(chip->regmap,
+			  chip->base + SMB5_BATTERY_CHARGER_STATUS_2, &st2);
+	if (ret)
+		return ret;
+	if (st2 & SMB5_CHARGER_ERROR_BAT_OV_BIT) {
+		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+		return 0;
+	}
+
+	ret = regmap_read(chip->regmap,
+			  chip->base + SMB5_BATTERY_CHARGER_STATUS_7, &st7);
+	if (ret)
+		return ret;
+
+	if (st7 & SMB5_BAT_TEMP_TOO_HOT_BIT ||
+	    chip->jeita_zone == SMB5_JZ_HOT ||
+	    chip->die_zone == SMB5_DZ_CRIT)
+		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (st7 & SMB5_BAT_TEMP_TOO_COLD_BIT || chip->jeita_zone == SMB5_JZ_COLD)
+		*val = POWER_SUPPLY_HEALTH_COLD;
+	else if (st7 & SMB5_BAT_TEMP_HOT_SOFT_BIT ||
+		 chip->jeita_zone == SMB5_JZ_WARM ||
+		 chip->die_zone != SMB5_DZ_NORMAL)
+		*val = POWER_SUPPLY_HEALTH_WARM;
+	else if (st7 & SMB5_BAT_TEMP_COLD_SOFT_BIT || chip->jeita_zone == SMB5_JZ_COOL)
+		*val = POWER_SUPPLY_HEALTH_COOL;
+	else
+		*val = POWER_SUPPLY_HEALTH_GOOD;
+
+	return 0;
+}
+
+static int smb5_get_property(struct power_supply *psy,
+			     enum power_supply_property psp,
+			     union power_supply_propval *val)
+{
+	struct smb5_chip *chip = power_supply_get_drvdata(psy);
+	unsigned int raw;
+	int online = 0, ret;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_MANUFACTURER:
+		val->strval = "Qualcomm";
+		return 0;
+	case POWER_SUPPLY_PROP_MODEL_NAME:
+		val->strval = "PM6150 SMB5";
+		return 0;
+	case POWER_SUPPLY_PROP_ONLINE:
+		return smb5_get_usb_online(chip, &val->intval);
+	case POWER_SUPPLY_PROP_STATUS:
+		return smb5_get_status(chip, &val->intval);
+	case POWER_SUPPLY_PROP_HEALTH:
+		return smb5_get_health(chip, &val->intval);
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		return smb5_get_usb_type(chip, &val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		if (!chip->usbin_v_chan)
+			return -ENODATA;
+		smb5_get_usb_online(chip, &online);
+		if (!online) {
+			val->intval = 0;
+			return 0;
+		}
+		return iio_read_channel_processed(chip->usbin_v_chan,
+						  &val->intval);
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		if (!chip->usbin_i_chan)
+			return -ENODATA;
+		smb5_get_usb_online(chip, &online);
+		if (!online) {
+			val->intval = 0;
+			return 0;
+		}
+		ret = iio_read_channel_processed(chip->usbin_i_chan,
+						 &val->intval);
+		if (ret < 0)
+			return ret;
+		val->intval *= SMB5_USBIN_I_BUCK_MULT;
+		return 0;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		ret = regmap_read(chip->regmap, chip->base + SMB5_ICL_STATUS,
+				  &raw);
+		if (ret)
+			return ret;
+		val->intval = raw * SMB5_CURRENT_STEP_UA;
+		return 0;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+		mutex_lock(&chip->lock);
+		val->intval = chip->fcc_ua;
+		mutex_unlock(&chip->lock);
+		return 0;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
+		mutex_lock(&chip->lock);
+		val->intval = chip->fv_uv;
+		mutex_unlock(&chip->lock);
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
+		mutex_lock(&chip->lock);
+		val->intval = chip->iterm_ua;
+		mutex_unlock(&chip->lock);
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		mutex_lock(&chip->lock);
+		val->intval = chip->behaviour;
+		mutex_unlock(&chip->lock);
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		mutex_lock(&chip->lock);
+		val->intval = chip->start_threshold;
+		mutex_unlock(&chip->lock);
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		mutex_lock(&chip->lock);
+		val->intval = chip->end_threshold;
+		mutex_unlock(&chip->lock);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int smb5_set_property(struct power_supply *psy,
+			     enum power_supply_property psp,
+			     const union power_supply_propval *val)
+{
+	struct smb5_chip *chip = power_supply_get_drvdata(psy);
+	bool dummy = false;
+	int ret = 0;
+
+	mutex_lock(&chip->lock);
+	switch (psp) {
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		if (val->intval < SMB5_ICL_MIN_UA ||
+		    val->intval > SMB5_ICL_MAX_UA) {
+			ret = -EINVAL;
+			break;
+		}
+		chip->icl_ua = val->intval;
+		ret = smb5_write_icl(chip, smb5_effective_icl_ua(chip));
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+		if (val->intval < SMB5_FCC_MIN_UA ||
+		    val->intval > chip->fcc_max_ua) {
+			ret = -EINVAL;
+			break;
+		}
+		chip->fcc_ua = val->intval;
+		ret = smb5_apply_policy_locked(chip);
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
+		if (val->intval < SMB5_FV_MIN_UV ||
+		    val->intval > chip->fv_max_uv) {
+			ret = -EINVAL;
+			break;
+		}
+		chip->fv_uv = val->intval;
+		ret = smb5_write_fv(chip, chip->fv_uv);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE &&
+		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE) {
+			ret = -EINVAL;
+			break;
+		}
+		chip->behaviour = val->intval;
+		ret = smb5_apply_policy_locked(chip);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		if (val->intval < 0 || val->intval >= chip->end_threshold) {
+			ret = -EINVAL;
+			break;
+		}
+		chip->start_threshold = val->intval;
+		smb5_update_supervision_locked(chip, &dummy);
+		ret = smb5_apply_policy_locked(chip);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (val->intval < 1 || val->intval > 100) {
+			ret = -EINVAL;
+			break;
+		}
+		chip->end_threshold = val->intval;
+		if (chip->start_threshold >= chip->end_threshold)
+			chip->start_threshold = max(0, chip->end_threshold - 3);
+		smb5_update_supervision_locked(chip, &dummy);
+		ret = smb5_apply_policy_locked(chip);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	mutex_unlock(&chip->lock);
+
+	if (!ret)
+		power_supply_changed(psy);
+	return ret;
+}
+
+static int smb5_property_is_writeable(struct power_supply *psy,
+				      enum power_supply_property psp)
+{
+	switch (psp) {
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static enum power_supply_property smb5_properties[] = {
+	POWER_SUPPLY_PROP_MANUFACTURER,
+	POWER_SUPPLY_PROP_MODEL_NAME,
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+};
+
+static const struct power_supply_desc smb5_psy_desc = {
+	.name = "pm6150-charger",
+	.type = POWER_SUPPLY_TYPE_USB,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_DCP),
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
+	.properties = smb5_properties,
+	.num_properties = ARRAY_SIZE(smb5_properties),
+	.get_property = smb5_get_property,
+	.set_property = smb5_set_property,
+	.property_is_writeable = smb5_property_is_writeable,
+};
+
+static irqreturn_t smb5_usb_plugin_irq(int irq, void *data)
+{
+	struct smb5_chip *chip = data;
+	bool dummy = false;
+
+	mutex_lock(&chip->lock);
+	if (smb5_is_usb_plugged(chip)) {
+		smb5_update_supervision_locked(chip, &dummy);
+		smb5_apply_hw_config_locked(chip);
+	} else {
+		chip->threshold_inhibit = false;
+		chip->pd_icl_ua = 0;
+		if (chip->behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
+			smb5_set_usbin_suspended(chip, false);
+	}
+	mutex_unlock(&chip->lock);
+
+	power_supply_changed(chip->chg_psy);
+	mod_delayed_work(system_wq, &chip->monitor_work,
+			 msecs_to_jiffies(SMB5_MONITOR_INTERVAL_MS));
+
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t smb5_state_change_irq(int irq, void *data)
+{
+	struct smb5_chip *chip = data;
+
+	power_supply_changed(chip->chg_psy);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t smb5_bat_ov_irq(int irq, void *data)
+{
+	struct smb5_chip *chip = data;
+
+	dev_warn(chip->dev, "Battery over-voltage interrupt\n");
+	power_supply_changed(chip->chg_psy);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t smb5_wdog_bark_irq(int irq, void *data)
+{
+	struct smb5_chip *chip = data;
+
+	regmap_write(chip->regmap, chip->base + SMB5_BARK_BITE_WDOG_PET,
+		     SMB5_BARK_BITE_WDOG_PET_BIT);
+	power_supply_changed(chip->chg_psy);
+	return IRQ_HANDLED;
+}
+
+static int smb5_psy_notifier_cb(struct notifier_block *nb,
+				unsigned long evt, void *ptr)
+{
+	struct smb5_chip *chip = container_of(nb, struct smb5_chip, psy_nb);
+	struct power_supply *psy = ptr;
+
+	if (evt == PSY_EVENT_PROP_CHANGED && psy && psy != chip->chg_psy &&
+	    psy->desc && psy->desc->name &&
+	    strstarts(psy->desc->name, "tcpm-source-psy"))
+		mod_delayed_work(system_wq, &chip->monitor_work, 0);
+
+	return NOTIFY_OK;
+}
+
+static void smb5_unregister_psy_notifier(void *data)
+{
+	power_supply_unreg_notifier(data);
+}
+
+static int smb5_init_irq(struct platform_device *pdev, struct smb5_chip *chip,
+			 const char *name, irq_handler_t handler, int *out_irq)
+{
+	int irq, ret;
+
+	irq = platform_get_irq_byname_optional(pdev, name);
+	if (irq <= 0)
+		return 0;
+
+	ret = devm_request_threaded_irq(chip->dev, irq, NULL, handler,
+					IRQF_ONESHOT, name, chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret,
+				     "Failed to request IRQ %s\n", name);
+
+	if (out_irq)
+		*out_irq = irq;
+	return 0;
+}
+
+static void smb5_restore_defaults(struct smb5_chip *chip)
+{
+	mutex_lock(&chip->lock);
+	smb5_set_usbin_suspended(chip, false);
+	regmap_update_bits(chip->regmap,
+			   chip->base + SMB5_USBIN_CMD_ICL_OVERRIDE,
+			   SMB5_ICL_OVERRIDE_BIT, 0);
+	regmap_update_bits(chip->regmap,
+			   chip->base + SMB5_USBIN_LOAD_CFG,
+			   SMB5_ICL_OVERRIDE_AFTER_APSD_BIT, 0);
+	regmap_update_bits(chip->regmap,
+			   chip->base + SMB5_USBIN_AICL_OPTIONS_CFG,
+			   SMB5_USBIN_AICL_EN_BIT |
+			   SMB5_USBIN_AICL_PERIODIC_RERUN_BIT |
+			   SMB5_SUSPEND_ON_COLLAPSE_USBIN_BIT,
+			   SMB5_USBIN_AICL_EN_BIT |
+			   SMB5_USBIN_AICL_PERIODIC_RERUN_BIT |
+			   SMB5_SUSPEND_ON_COLLAPSE_USBIN_BIT);
+	if (chip->jeita_zone != SMB5_JZ_HOT)
+		smb5_set_charging_enabled(chip, true);
+	mutex_unlock(&chip->lock);
+}
+
+static int smb5_probe(struct platform_device *pdev)
+{
+	struct power_supply_config psy_cfg = {};
+	struct smb5_chip *chip;
+	bool dummy = false;
+	int ret;
+
+	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
+	if (!chip)
+		return -ENOMEM;
+
+	chip->dev = &pdev->dev;
+	mutex_init(&chip->lock);
+
+	chip->regmap = dev_get_regmap(chip->dev->parent, NULL);
+	if (!chip->regmap)
+		return dev_err_probe(chip->dev, -ENODEV,
+				     "Failed to locate parent regmap\n");
+
+	ret = device_property_read_u32(chip->dev, "reg", &chip->base);
+	if (ret < 0)
+		return dev_err_probe(chip->dev, ret,
+				     "Couldn't read base address\n");
+
+	chip->usbin_v_chan = devm_iio_channel_get(chip->dev, "usbin_v");
+	if (IS_ERR(chip->usbin_v_chan)) {
+		if (PTR_ERR(chip->usbin_v_chan) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		chip->usbin_v_chan = NULL;
+	}
+
+	chip->usbin_i_chan = devm_iio_channel_get(chip->dev, "usbin_i");
+	if (IS_ERR(chip->usbin_i_chan)) {
+		if (PTR_ERR(chip->usbin_i_chan) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		chip->usbin_i_chan = NULL;
+	}
+
+	/* Conservative defaults before reading DT battery profile */
+	chip->icl_ua = SMB5_ICL_DEFAULT_UA;
+	chip->fcc_ua = 2000000;
+	chip->fcc_max_ua = SMB5_FCC_MAX_UA;
+	chip->fv_uv = 4400000;
+	chip->fv_max_uv = SMB5_FV_MAX_SAFE_UV;
+	chip->iterm_ua = SMB5_ITERM_DEFAULT_UA;
+	chip->temp_cold_dc = SMB5_TEMP_COLD_DC;
+	chip->temp_cool_dc = SMB5_TEMP_COOL_DC;
+	chip->temp_warm_dc = SMB5_TEMP_WARM_DC;
+	chip->temp_hot_dc = SMB5_TEMP_HOT_DC;
+	chip->behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+	chip->start_threshold = 97;
+	chip->end_threshold = 100;
+
+	ret = devm_delayed_work_autocancel(chip->dev, &chip->monitor_work,
+					   smb5_monitor_work);
+	if (ret)
+		return ret;
+
+	psy_cfg.drv_data = chip;
+	psy_cfg.fwnode = dev_fwnode(chip->dev);
+
+	chip->chg_psy = devm_power_supply_register(chip->dev, &smb5_psy_desc,
+						   &psy_cfg);
+	if (IS_ERR(chip->chg_psy))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
+				     "Failed to register charger power supply\n");
+
+	ret = power_supply_get_battery_info(chip->chg_psy, &chip->batt_info);
+	if (!ret && chip->batt_info) {
+		if (chip->batt_info->constant_charge_current_max_ua > 0) {
+			chip->fcc_max_ua = clamp(chip->batt_info->constant_charge_current_max_ua,
+						 SMB5_FCC_MIN_UA,
+						 SMB5_FCC_MAX_UA);
+			chip->fcc_ua = chip->fcc_max_ua;
+			chip->icl_ua = min(chip->fcc_max_ua, SMB5_ICL_DEFAULT_UA);
+		}
+		if (chip->batt_info->constant_charge_voltage_max_uv > 0) {
+			chip->fv_max_uv = clamp(chip->batt_info->constant_charge_voltage_max_uv,
+						SMB5_FV_MIN_UV,
+						SMB5_FV_MAX_SAFE_UV);
+			chip->fv_uv = chip->fv_max_uv;
+		} else if (chip->batt_info->voltage_max_design_uv > 0) {
+			chip->fv_max_uv = clamp(chip->batt_info->voltage_max_design_uv,
+						SMB5_FV_MIN_UV,
+						SMB5_FV_MAX_SAFE_UV);
+			chip->fv_uv = chip->fv_max_uv;
+		}
+		if (chip->batt_info->charge_term_current_ua > 0)
+			chip->iterm_ua = clamp(chip->batt_info->charge_term_current_ua,
+					       SMB5_ITERM_MIN_UA,
+					       SMB5_ITERM_MAX_UA);
+		if (chip->batt_info->temp_alert_min != INT_MIN) {
+			chip->temp_cold_dc = chip->batt_info->temp_alert_min * 10;
+			chip->temp_cool_dc = chip->temp_cold_dc + 50;
+		}
+		if (chip->batt_info->temp_alert_max != INT_MAX)
+			chip->temp_warm_dc = chip->batt_info->temp_alert_max * 10;
+		if (chip->batt_info->temp_max != INT_MAX)
+			chip->temp_hot_dc = chip->batt_info->temp_max * 10;
+	}
+
+	/* Program float voltage and hardware ADC termination threshold */
+	smb5_write_fv(chip, chip->fv_uv);
+	smb5_write_iterm(chip, chip->iterm_ua);
+
+	/* Disarm hardware bark/bite watchdog and open USBIN OVP window */
+	regmap_update_bits(chip->regmap, chip->base + SMB5_WD_CFG,
+			   SMB5_WDOG_TIMER_EN_BIT |
+			   SMB5_WDOG_TIMER_EN_ON_PLUGIN_BIT |
+			   SMB5_BARK_WDOG_INT_EN_BIT |
+			   SMB5_WATCHDOG_TRIGGER_AFP_EN_BIT, 0);
+	regmap_write(chip->regmap, chip->base + SMB5_USBIN_ADAPTER_ALLOW_CFG,
+		     SMB5_ADAPTER_ALLOW_5V_TO_12V);
+	regmap_write(chip->regmap,
+		     chip->base + SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE,
+		     SMB5_ADAPTER_ALLOW_CONTINUOUS_BIT);
+	regmap_write(chip->regmap, chip->base + SMB5_USBIN_INT_LATCHED_CLR,
+		     0xff);
+
+	ret = smb5_init_irq(pdev, chip, "usb-plugin", smb5_usb_plugin_irq,
+			    &chip->cable_irq);
+	if (ret)
+		return ret;
+	ret = smb5_init_irq(pdev, chip, "chg-state-change",
+			    smb5_state_change_irq, NULL);
+	if (ret)
+		return ret;
+	ret = smb5_init_irq(pdev, chip, "bat-ov", smb5_bat_ov_irq, NULL);
+	if (ret)
+		return ret;
+	ret = smb5_init_irq(pdev, chip, "usbin-icl-change",
+			    smb5_state_change_irq, NULL);
+	if (ret)
+		return ret;
+	ret = smb5_init_irq(pdev, chip, "wdog-bark", smb5_wdog_bark_irq, NULL);
+	if (ret)
+		return ret;
+
+	if (chip->cable_irq > 0) {
+		ret = dev_pm_set_wake_irq(chip->dev, chip->cable_irq);
+		if (ret)
+			dev_warn(chip->dev, "Failed to set wake IRQ: %d\n", ret);
+	}
+
+	chip->psy_nb.notifier_call = smb5_psy_notifier_cb;
+	ret = power_supply_reg_notifier(&chip->psy_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(chip->dev, smb5_unregister_psy_notifier,
+				       &chip->psy_nb);
+	if (ret)
+		return ret;
+
+	platform_set_drvdata(pdev, chip);
+	if (smb5_is_usb_plugged(chip)) {
+		mutex_lock(&chip->lock);
+		smb5_update_supervision_locked(chip, &dummy);
+		smb5_apply_hw_config_locked(chip);
+		mutex_unlock(&chip->lock);
+		schedule_delayed_work(&chip->monitor_work,
+				      msecs_to_jiffies(SMB5_MONITOR_INTERVAL_MS));
+	}
+
+	return 0;
+}
+
+static void smb5_remove(struct platform_device *pdev)
+{
+	struct smb5_chip *chip = platform_get_drvdata(pdev);
+
+	smb5_restore_defaults(chip);
+}
+
+static void smb5_shutdown(struct platform_device *pdev)
+{
+	struct smb5_chip *chip = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&chip->monitor_work);
+	smb5_restore_defaults(chip);
+}
+
+static const struct of_device_id smb5_of_match[] = {
+	{ .compatible = "qcom,pm6150-charger" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, smb5_of_match);
+
+static struct platform_driver qcom_smb5_charger_driver = {
+	.driver = {
+		.name = "qcom-smb5-charger",
+		.of_match_table = smb5_of_match,
+	},
+	.probe = smb5_probe,
+	.remove = smb5_remove,
+	.shutdown = smb5_shutdown,
+};
+module_platform_driver(qcom_smb5_charger_driver);
+
+MODULE_DESCRIPTION("Qualcomm PM6150 SMB5 Switch-Mode Battery Charger Driver");
+MODULE_LICENSE("GPL");
